@@ -6,45 +6,106 @@ const _EXT_PATH_RE := '(?m)^\\[ext_resource [^\\]]*path="([^"]+)"'
 const _REF_RE := '(Ext|Sub)Resource\\("([^"]+)"\\)'
 const _ARRAY_LINE_RE := '^(\\w+ = Array\\[[^\\]]*\\]\\()\\[(.*)\\](\\))$'
 
+const _SLOTS_DIR := "user://MultiSaveSlots"
+const _DISMISSED_SECTION := "save_item_warnings"  # mod_config.cfg: mod dir -> JSON array of the paths whose warning was dismissed
+
 var _game_files := {}  # res:// paths in the game's pck, read on first use; empty if unreadable
 
 
-# {path: text} of the game's own save files (the save classes in RTV_RESOURCE_SERIALIZED_SKIP).
+# {path: text} of the game's own save files (the save classes in RTV_RESOURCE_SERIALIZED_SKIP): the live ones in user://, and, with a multi-slot mod
+# (Multi Save Slots keeps each slot in user://MultiSaveSlots/slot<N>/ and copies the active one to user://), the other slots' too: they load the
+# same way once that slot is picked. The active slot's own folder is a mirror of user:// and is skipped.
 func _vanilla_saves() -> Dictionary:
 	var saves := {}
-	for file: String in DirAccess.get_files_at("user://"):
-		var text := FileAccess.get_file_as_string("user://" + file) if file.ends_with(".tres") else ""
-		var save_class := RegEx.create_from_string(_SAVE_CLASS_RE).search(text)
-		if save_class != null and RTV_RESOURCE_SERIALIZED_SKIP.has(save_class.get_string(1) + ".gd"):
-			saves["user://" + file] = text
+	_collect_saves("user://", saves)
+	var active := _active_slot()
+	for slot: String in DirAccess.get_directories_at(_SLOTS_DIR):
+		if slot != "slot" + str(active):
+			_collect_saves(_SLOTS_DIR + "/" + slot + "/", saves)
 	return saves
 
 
-# {save path: [res:// paths that neither the game nor an enabled mod ships]}. A mod disabled in
-# the launcher is still mounted this session, so only the game's own file list can tell it apart.
-func _missing_items_in_saves() -> Dictionary:
-	var found := {}
+func _collect_saves(dir: String, into: Dictionary) -> void:
+	for file: String in DirAccess.get_files_at(dir):
+		var text := FileAccess.get_file_as_string(dir + file) if file.ends_with(".tres") else ""
+		var save_class := RegEx.create_from_string(_SAVE_CLASS_RE).search(text)
+		if save_class != null and RTV_RESOURCE_SERIALIZED_SKIP.has(save_class.get_string(1) + ".gd"):
+			into[dir + file] = text
+
+
+# The active slot number of Multi Save Slots, or 0 without it.
+func _active_slot() -> int:
+	var state := ConfigFile.new()
+	return int(state.get_value("state", "active_slot", 0)) if state.load(_SLOTS_DIR + "/state.cfg") == OK else 0
+
+
+# The name of a save to show: "Character.tres" for a live one, with the slot's name when a multi-slot mod is there ("Character.tres (slot "Ironman")").
+func _save_label(path: String) -> String:
+	var parts := path.trim_prefix("user://").split("/")
+	var slot_dir := parts[1] if parts.size() == 3 and parts[0] == "MultiSaveSlots" else ("slot" + str(_active_slot()) if _active_slot() > 0 else "")
+	if slot_dir == "":
+		return parts[-1]
+	var meta := ConfigFile.new()
+	var shown := str(meta.get_value("meta", "display_name", slot_dir.trim_prefix("slot"))) if meta.load(_SLOTS_DIR + "/" + slot_dir + "/_meta.cfg") == OK else slot_dir.trim_prefix("slot")
+	return '%s (slot %s%s)' % [parts[-1], shown, ", not the active one" if parts.size() == 3 else ", active"]
+
+
+# What the saves hold that neither the game nor an enabled mod ships, in two groups:
+#   "gone": {save path: [res:// paths]}: the mod the path belongs to is not there at all (no enabled mod ships a file under res://mods/<dir>/), or
+#           the path is not under a mod's folder. These gate Clean saves.
+#   "unverified": {mod dir: {path: [saves that name it]}}: the mod IS there but does not ship this file (a resource it makes at run time, or a file a new version dropped).
+#           Never stripped; only warned about, and the warning can be dismissed (see _unverified_to_warn).
+# A mod disabled in the launcher is still mounted this session, so only the game's own file list can tell it apart.
+func _scan_saves() -> Dictionary:
+	var gone := {}
+	var unverified := {}
 	var shipped := {}
+	var mod_dirs := {}
+	var enabled_read := false
 	var saves := _vanilla_saves()
 	for path: String in saves:
 		var missing := []
 		for p in _save_item_paths(saves[path]):
 			if not p.begins_with("res://") or _is_game_file(p):
 				continue
-			if shipped.is_empty():
+			if not enabled_read:
+				enabled_read = true
 				shipped = _paths_of_enabled_mods()
-			if not shipped.has(p):
+				for shipped_path: String in shipped:
+					var shipped_dir := _mod_dir_of(shipped_path)
+					if shipped_dir != "":
+						mod_dirs[shipped_dir] = true
+			if shipped.has(p):
+				continue
+			var dir := _mod_dir_of(p)
+			if dir != "" and mod_dirs.has(dir):
+				if not unverified.has(dir):
+					unverified[dir] = {}
+				if not unverified[dir].has(p):
+					unverified[dir][p] = []
+				unverified[dir][p].append(path)
+			else:
 				missing.append(p)
 		if not missing.is_empty():
-			found[path] = missing
-	return found
+			gone[path] = missing
+	return {"gone": gone, "unverified": unverified}
+
+
+func _missing_items_in_saves() -> Dictionary:
+	return _scan_saves()["gone"]
+
+
+# <dir> of res://mods/<dir>/...; "" for any other path.
+func _mod_dir_of(path: String) -> String:
+	var parts := path.trim_prefix("res://").split("/")
+	return parts[1] if parts[0] == "mods" and parts.size() > 2 else ""
 
 
 func _is_game_file(path: String) -> bool:
 	if _game_files.is_empty():
 		for entry in _parse_pck_file_list(_locate_game_pck()):
-			# The pck lists resources as <name>.remap and compiled scripts as .gdc.
-			var file := ("res://" + entry.trim_prefix("res://").trim_prefix("/")).trim_suffix(".remap")
+			# The pck lists resources as <name>.remap, imported assets as <name>.import and compiled scripts as .gdc.
+			var file := ("res://" + entry.trim_prefix("res://").trim_prefix("/")).trim_suffix(".remap").trim_suffix(".import")
 			if file.ends_with(".gdc"):
 				file = file.trim_suffix(".gdc") + ".gd"
 			_game_files[file] = true
@@ -77,8 +138,17 @@ func _paths_of_enabled_mods() -> Dictionary:
 	return paths
 
 
-# Every res:// path the mod ships.
+# Every res:// path the mod ships. An imported asset ships as <file>.import plus the imported copy, not the source file (a mod's PNG
+# icon is only <name>.png.import in its archive), yet the game and the saves name the source path: both count.
 func _entry_paths(entry: Dictionary) -> Dictionary:
+	var paths := _raw_entry_paths(entry)
+	for file: String in paths.keys():
+		if file.ends_with(".import") or file.ends_with(".remap"):
+			paths[file.get_basename()] = true
+	return paths
+
+
+func _raw_entry_paths(entry: Dictionary) -> Dictionary:
 	var paths := {}
 	if entry["ext"] == "folder":
 		_list_files(entry["full_path"], "res://", paths)
@@ -170,6 +240,20 @@ func _clean_saves(scan: Dictionary) -> int:
 	return cleaned
 
 
+# {mod name: {paths: [...], saves: [labels]}} for the UI: which mod, which files, and in which saves.
+func _gone_by_mod(scan: Dictionary) -> Dictionary:
+	var by_mod := {}
+	for save: String in scan:
+		for p: String in scan[save]:
+			var name := _mod_dir_of(p) if _mod_dir_of(p) != "" else p.get_file()
+			if not by_mod.has(name):
+				by_mod[name] = {"paths": [], "saves": []}
+			by_mod[name]["paths"].append(p)
+			if not by_mod[name]["saves"].has(_save_label(save)):
+				by_mod[name]["saves"].append(_save_label(save))
+	return by_mod
+
+
 # res://mods/<name>/... gives <name>; any other path gives its file name.
 func _mod_names(scan: Dictionary) -> PackedStringArray:
 	var names := {}
@@ -186,8 +270,11 @@ func _confirm_clean_saves(scan: Dictionary) -> bool:
 	var d := ConfirmationDialog.new()
 	d.title = "Clean saves"
 	d.ok_button_text = "Clean"
-	d.dialog_text = "Remove the items of %s from %d save file(s)?\n\nThis cannot be undone. Each file is copied to <name>.pre_clean_<time> first, but the game never restores from that copy." % [
-			", ".join(_mod_names(scan)), scan.size()]
+	var labels := []
+	for save: String in scan:
+		labels.append(_save_label(save))
+	d.dialog_text = "Remove the items of %s from %d save file(s)?\n\n%s\n\nThis cannot be undone. Each file is copied to <name>.pre_clean_<time> first, but the game never restores from that copy." % [
+			", ".join(_mod_names(scan)), scan.size(), "\n".join(labels)]
 	_attach_ui_dialog(d)
 	style_dialog_danger_button(d.get_ok_button())
 	return await _await_dialog_choice(d)
@@ -198,3 +285,77 @@ func _offer_clean_saves() -> void:
 	var scan := _missing_items_in_saves()
 	if not scan.is_empty() and await _confirm_clean_saves(scan):
 		_clean_saves(scan)
+
+
+# {mod dir: {paths, saves: labels}} of the unverified items to warn about: those of a mod with a path its dismissed snapshot does not hold. A dismissal is a
+# snapshot of what was unverified then, per mod, so an update that ships the file (the path leaves the set) or one more path going missing
+# (it is not in the snapshot) brings the warning back; a snapshot is trimmed to the paths still unverified, so one that was fixed and breaks
+# again warns again.
+func _unverified_to_warn(unverified: Dictionary) -> Dictionary:
+	var snapshots := _dismissed_snapshots()
+	var warn := {}
+	var trimmed := false
+	for dir: String in unverified:
+		var now: Dictionary = unverified[dir]
+		var known: Dictionary = snapshots.get(dir, {})
+		if now.keys().any(func(p: String) -> bool: return not known.has(p)):
+			var paths: Array = now.keys()
+			paths.sort()
+			var saves := {}
+			for p: String in paths:
+				for save: String in now[p]:
+					saves[_save_label(save)] = true
+			warn[dir] = {"paths": paths, "saves": saves.keys()}
+	for dir: String in snapshots.keys():
+		var now: Dictionary = unverified.get(dir, {})
+		var kept := {}
+		for p: String in snapshots[dir]:
+			if now.has(p):
+				kept[p] = true
+		if kept.size() != (snapshots[dir] as Dictionary).size():
+			trimmed = true
+			if kept.is_empty():
+				snapshots.erase(dir)
+			else:
+				snapshots[dir] = kept
+	if trimmed:
+		_write_dismissed_snapshots(snapshots)
+	return warn
+
+
+func _dismiss_unverified(dir: String, paths: Array) -> void:
+	var snapshots := _dismissed_snapshots()
+	var kept := {}
+	for p in paths:
+		kept[p] = true
+	snapshots[dir] = kept
+	_write_dismissed_snapshots(snapshots)
+
+
+# {mod dir: {path: true}}
+func _dismissed_snapshots() -> Dictionary:
+	var out := {}
+	var cfg := ConfigFile.new()
+	if _ui_cfg_load(cfg) != OK or not cfg.has_section(_DISMISSED_SECTION):
+		return out
+	for dir: String in cfg.get_section_keys(_DISMISSED_SECTION):
+		var parsed: Variant = JSON.parse_string(str(cfg.get_value(_DISMISSED_SECTION, dir)))
+		if parsed is Array:
+			var paths := {}
+			for p in parsed:
+				paths[str(p)] = true
+			out[dir] = paths
+	return out
+
+
+func _write_dismissed_snapshots(snapshots: Dictionary) -> void:
+	var cfg := ConfigFile.new()
+	if _mod_sources_write_blocked(_ui_cfg_load(cfg), "the dismissed save warnings"):
+		return
+	if cfg.has_section(_DISMISSED_SECTION):
+		cfg.erase_section(_DISMISSED_SECTION)
+	for dir: String in snapshots:
+		var paths: Array = (snapshots[dir] as Dictionary).keys()
+		paths.sort()
+		cfg.set_value(_DISMISSED_SECTION, dir, JSON.stringify(paths))
+	_persist_ui_cfg(cfg)

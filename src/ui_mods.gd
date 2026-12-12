@@ -571,13 +571,14 @@ func _build_missing(list: VBoxContainer, tabs: TabContainer) -> void:
 
 
 func _build_save_orphans(list: VBoxContainer, tabs: TabContainer) -> void:
-	var scan := _missing_items_in_saves()
+	var found := _scan_saves()
+	_build_unverified_save_items(list, tabs, _unverified_to_warn(found["unverified"]))
+	var scan: Dictionary = found["gone"]
 	if scan.is_empty():
 		return
-	var names := ", ".join(_mod_names(scan))
 	var hdr_row := HBoxContainer.new()
 	list.add_child(hdr_row)
-	var hdr := _make_head_label("Saves hold items from missing mods", COL_ERR)
+	var hdr := _make_head_label("Saves use items of mods that are not installed", COL_ERR)
 	hdr.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	hdr_row.add_child(hdr)
 	var clean_btn := Button.new()
@@ -589,9 +590,37 @@ func _build_save_orphans(list: VBoxContainer, tabs: TabContainer) -> void:
 			_show_info_toast("Cleaned %d save file(s)." % _clean_saves(scan))
 		_rebuild_mods_tab(tabs)
 	)
-	var lbl := _make_sub_label("%d save file(s): %s" % [scan.size(), names], COL_ERR)
-	lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
-	list.add_child(lbl)
+	var by_mod := _gone_by_mod(scan)
+	for name: String in by_mod:
+		var lbl := _make_sub_label("%s: %d file(s) in %s" % [name, by_mod[name]["paths"].size(), ", ".join(by_mod[name]["saves"])], COL_ERR, "\n".join(by_mod[name]["paths"]))
+		lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		list.add_child(lbl)
+	list.add_child(_make_sub_label("Nothing of that mod is installed, so these saves may fail to load or crash.", COL_TEXT_DIM))
+	list.add_child(HSeparator.new())
+
+
+# A mod that is installed but does not ship every file the saves name (a resource it makes at run time, or one a new version dropped): a warning
+# only, never cleaned, and dismissable per mod (see _unverified_to_warn).
+func _build_unverified_save_items(list: VBoxContainer, tabs: TabContainer, warn: Dictionary) -> void:
+	if warn.is_empty():
+		return
+	list.add_child(_make_head_label("Saves name files that an installed mod does not ship", COL_WARN))
+	for dir: String in warn:
+		var paths: Array = warn[dir]["paths"]
+		var row := HBoxContainer.new()
+		list.add_child(row)
+		var lbl := _make_sub_label("%s: %d file(s) in %s" % [dir, paths.size(), ", ".join(warn[dir]["saves"])], COL_WARN, "\n".join(paths))
+		lbl.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		row.add_child(lbl)
+		var dismiss := Button.new()
+		dismiss.text = "Dismiss"
+		row.add_child(dismiss)
+		_wire_hint(dismiss, "Hide this warning. It returns if an update fixes it and it breaks again, or another file goes missing from this mod.")
+		dismiss.pressed.connect(func():
+			_dismiss_unverified(dir, paths)
+			_rebuild_mods_tab(tabs)
+		)
+	list.add_child(_make_sub_label("The mod is installed, so the saves most likely load; an item from these files may show up blank or be dropped.", COL_TEXT_DIM))
 	list.add_child(HSeparator.new())
 
 

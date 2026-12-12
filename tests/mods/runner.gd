@@ -1433,6 +1433,13 @@ func _t103_scan_flags_items_of_disabled_mods(ml: Object) -> void:
 	ml._ui_mod_entries.clear()
 	_assert(ml._missing_items_in_saves().get(save).size() == 2, "T103: with no enabled mod both mod items are missing")
 	_assert(ml._items_in_saves({"res://mods/On/on_a.tres": true}).get(save) == ["res://mods/On/on_a.tres"], "T103: one mod's items")
+	_assert(not ml._scan_saves()["unverified"].has("On"), "T103: no enabled mod, nothing is merely unverified")
+	ml._ui_mod_entries.assign([{"ext": "folder", "full_path": dir, "enabled": true}])
+	var text2 := text + '[ext_resource type="Texture2D" path="res://mods/On/made_at_runtime.tres" id="rt"]\n'
+	FileAccess.open(save, FileAccess.WRITE).store_string(text2)
+	var scan2: Dictionary = ml._scan_saves()
+	_assert(scan2["unverified"].has("On") and scan2["unverified"]["On"].has("res://mods/On/made_at_runtime.tres"), "T103: a file missing from a present mod is only unverified")
+	_assert(ml._missing_items_in_saves().get(save) == ["res://mods/Off/other.tres"], "T103: and it does not gate the clean")
 	H.remove_user_file(save)
 	DirAccess.remove_absolute(dir + "/mods/On/on_a.tres")
 	DirAccess.remove_absolute(dir + "/mods/On/gone_b.tres")
